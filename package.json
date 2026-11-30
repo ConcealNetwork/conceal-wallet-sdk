@@ -42,10 +42,10 @@
     "release": "npm run build && npm pack"
   },
   "dependencies": {
-    "conceal-lib-js": "https://github.com/ConcealNetwork/conceal-lib-js/releases/download/v0.3.6/conceal-lib-js-0.3.6.tgz"
+    "conceal-lib-js": "https://github.com/ConcealNetwork/conceal-lib-js/releases/download/v0.3.7/conceal-lib-js-0.3.7.tgz"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.5.15",
+    "@biomejs/biome": "2.6.2",
     "@types/node": "^25",
     "tsup": "^8.5.0",
     "typescript": "^6",
