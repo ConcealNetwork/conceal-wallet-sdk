@@ -153,6 +153,15 @@ describe("getHeight", () => {
     await expect(client.getHeight()).rejects.toThrow(/invalid height/i);
   });
 
+  it("rejects when the body is not valid JSON", async () => {
+    const fetchMock = vi.fn(
+      async () =>
+        new Response("not-json", { status: 200, headers: { "Content-Type": "text/plain" } }),
+    ) as unknown as typeof fetch;
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: fetchMock });
+    await expect(client.getHeight()).rejects.toThrow(/not valid JSON/);
+  });
+
   it("rejects when the response is not a JSON object", async () => {
     const fetchMock = vi.fn(
       async () =>
@@ -424,6 +433,32 @@ describe("timeouts", () => {
     ) as unknown as typeof fetch;
 
     const client = createDaemonClient({ nodeUrl: NODE, fetch: hangingFetch, timeoutMs: 50 });
+
+    const promise = client.getHeight();
+    const assertion = expect(promise).rejects.toThrow(/timed out after 50ms/);
+    await vi.advanceTimersByTimeAsync(60);
+    await assertion;
+  });
+
+  it("rejects when the response body stalls past timeoutMs", async () => {
+    // Headers arrive immediately. The body honors abort but rejects with a
+    // plain Error, so the client must key off the signal rather than AbortError.
+    const stalledBodyFetch = vi.fn((_url: string, init?: RequestInit) => {
+      const signal = init?.signal;
+      const response = {
+        ok: true,
+        status: 200,
+        json: () =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () => {
+              reject(new Error("body stalled"));
+            });
+          }),
+      };
+      return Promise.resolve(response as Response);
+    }) as unknown as typeof fetch;
+
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: stalledBodyFetch, timeoutMs: 50 });
 
     const promise = client.getHeight();
     const assertion = expect(promise).rejects.toThrow(/timed out after 50ms/);

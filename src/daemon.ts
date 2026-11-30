@@ -267,40 +267,45 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
   ): Promise<Record<string, unknown>> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const timeoutError = () =>
+      new Error(`Daemon request to "${path}" timed out after ${timeoutMs}ms.`);
 
-    let response: Response;
+    // The timer stays armed through the body read. fetch() fulfills on headers,
+    // and a peer can stall the body after a 200.
     try {
-      response = await fetchImpl(`${base}${path}`, {
-        method,
-        headers: JSON_HEADERS,
-        body: method === "POST" ? JSON.stringify(body ?? {}) : undefined,
-        signal: controller.signal,
-      });
-    } catch (error: unknown) {
-      if (error instanceof Error && error.name === "AbortError") {
-        throw new Error(`Daemon request to "${path}" timed out after ${timeoutMs}ms.`);
+      let response: Response;
+      try {
+        response = await fetchImpl(`${base}${path}`, {
+          method,
+          headers: JSON_HEADERS,
+          body: method === "POST" ? JSON.stringify(body ?? {}) : undefined,
+          signal: controller.signal,
+        });
+      } catch (error: unknown) {
+        if (controller.signal.aborted) throw timeoutError();
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(`Daemon request to "${path}" failed: ${reason}`);
       }
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`Daemon request to "${path}" failed: ${reason}`);
+
+      if (!response.ok) {
+        throw new Error(`Daemon request to "${path}" returned HTTP ${response.status}.`);
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = await response.json();
+      } catch {
+        if (controller.signal.aborted) throw timeoutError();
+        throw new Error(`Daemon response for "${path}" was not valid JSON.`);
+      }
+
+      if (!isRecord(parsed)) {
+        throw new Error(`Daemon response for "${path}" was not a JSON object.`);
+      }
+      return parsed;
     } finally {
       clearTimeout(timeoutId);
     }
-
-    if (!response.ok) {
-      throw new Error(`Daemon request to "${path}" returned HTTP ${response.status}.`);
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = await response.json();
-    } catch {
-      throw new Error(`Daemon response for "${path}" was not valid JSON.`);
-    }
-
-    if (!isRecord(parsed)) {
-      throw new Error(`Daemon response for "${path}" was not a JSON object.`);
-    }
-    return parsed;
   }
 
   async function getHeight(): Promise<number> {
