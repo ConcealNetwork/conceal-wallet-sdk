@@ -54,6 +54,28 @@ describe("encrypt/decrypt round-trip", () => {
     expect(isSmartMessage(decrypted)).toBe(true);
   });
 
+  it("round-trips an ai/ask smart message (ChaCha12) with whole-word action", () => {
+    const body = encodeSmartMessage("ai", "ask", "nonce", "model", "120", "ccx7...");
+    expect(body).toBe("{ai,ask,nonce,model,120,ccx7...}");
+    expect(isKnownSmartMessage(body)).toBe(true);
+
+    const ct = encryptMessage(body, keyAtoB);
+    const decrypted = decryptMessage(ct, keyBfromA);
+    expect(decrypted).toBe(body);
+    expect(isKnownSmartMessage(decrypted)).toBe(true);
+  });
+
+  it("round-trips an ai/quote smart message (ChaCha12) with whole-word action", () => {
+    const body = encodeSmartMessage("ai", "quote", "request-id", "usd", "42");
+    expect(body).toBe("{ai,quote,request-id,usd,42}");
+    expect(isKnownSmartMessage(body)).toBe(true);
+
+    const ct = encryptMessage(body, keyAtoB);
+    const decrypted = decryptMessage(ct, keyBfromA);
+    expect(decrypted).toBe(body);
+    expect(isKnownSmartMessage(decrypted)).toBe(true);
+  });
+
   it("decrypts an unknown-but-structural smart message via the broadened gate", () => {
     // {xyz,a} is structurally a smart message but xyz is not a KNOWN_MODULE, so
     // encrypt uses ChaCha8 (not known). Decrypt's ChaCha12 path rejects it
@@ -114,6 +136,13 @@ describe("smart-message encode/parse", () => {
     // Every mapping in ACTION_MAP shortens the action's encoded form.
     for (const [verbose, short] of Object.entries(ACTION_MAP)) {
       expect(encodeSmartMessage("mod", verbose)).toBe(`{mod,${short}}`);
+    }
+  });
+
+  it("keeps ai actions ask, quote, pay, ready as whole words on the wire", () => {
+    for (const action of ["ask", "quote", "pay", "ready"]) {
+      expect(ACTION_MAP).not.toHaveProperty(action);
+      expect(encodeSmartMessage("ai", action, "x")).toBe(`{ai,${action},x}`);
     }
   });
 

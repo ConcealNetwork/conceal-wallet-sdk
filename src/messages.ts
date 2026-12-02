@@ -40,6 +40,7 @@ export const KNOWN_MODULES: readonly string[] = [
   "contact",
   "agent",
   "status",
+  "ai",
 ];
 const KNOWN_MODULE_SET = new Set(KNOWN_MODULES);
 
