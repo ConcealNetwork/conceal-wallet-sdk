@@ -8,7 +8,9 @@
  * uses (`getheight`, `feeaddress`, `sendrawtransaction`, `getrandom_outs`,
  * `get_raw_transactions_by_heights`), but modernized: pluggable `fetch`, no DOM
  * or Node globals assumed, per-request timeout via `AbortController`, and every
- * response shape validated before it is trusted.
+ * response shape validated before it is trusted. Every transport-level failure
+ * (timeout, network, HTTP, undecodable body) is thrown as a
+ * {@link DaemonRequestError} with a stable `code`.
  */
 
 import type { Hex } from "./types";
@@ -155,6 +157,77 @@ export interface DaemonClient {
   getTransactionsPool(): Promise<DaemonRawTransaction[]>;
 }
 
+/**
+ * Stable failure class for a {@link DaemonClient} request that never produced a
+ * usable JSON object. Consumers must branch on this (or {@link isDaemonTimeout})
+ * rather than on error message text.
+ *
+ * - `timeout` — the request exceeded `timeoutMs` before headers or before the
+ *   body finished arriving. The daemon may still have received and relayed a
+ *   submitted transaction, so a timed-out submit is possibly in flight.
+ * - `network` — `fetch` rejected (DNS, TLS, connection reset, offline).
+ * - `http` — a non-2xx response (`status` carries the HTTP status code).
+ * - `decode` — a 2xx response whose body was not a JSON object.
+ *
+ * Errors thrown after a response was parsed and validated as an object (non-OK
+ * daemon `status`, malformed fields, invalid arguments) are plain `Error`s: the
+ * daemon answered, so nothing is in flight.
+ */
+export class DaemonRequestError extends Error {
+  /** Stable failure class; see {@link DaemonRequestErrorCode}. */
+  readonly code: DaemonRequestErrorCode;
+  /** Daemon endpoint the request targeted (e.g. `"sendrawtransaction"`). */
+  readonly path: string;
+  /** HTTP status code; present only for `code === "http"`. */
+  declare readonly status?: number;
+  /** Effective request timeout in ms; present only for `code === "timeout"`. */
+  declare readonly timeoutMs?: number;
+
+  constructor(
+    code: DaemonRequestErrorCode,
+    message: string,
+    options: { path: string; status?: number; timeoutMs?: number; cause?: unknown },
+  ) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.name = "DaemonRequestError";
+    this.code = code;
+    this.path = options.path;
+    if (options.status !== undefined) this.status = options.status;
+    if (options.timeoutMs !== undefined) this.timeoutMs = options.timeoutMs;
+  }
+}
+
+/** Stable failure classes carried by {@link DaemonRequestError.code}. */
+export type DaemonRequestErrorCode = "timeout" | "network" | "http" | "decode";
+
+const DAEMON_REQUEST_ERROR_CODES: readonly DaemonRequestErrorCode[] = [
+  "timeout",
+  "network",
+  "http",
+  "decode",
+];
+
+/**
+ * True when `error` is a daemon request failure ({@link DaemonRequestError}).
+ * Also accepts a matching error from another copy of the SDK (dual ESM/CJS
+ * bundles, duplicated package installs) by checking its `name` and `code`.
+ */
+export function isDaemonRequestError(error: unknown): error is DaemonRequestError {
+  if (error instanceof DaemonRequestError) return true;
+  if (!(error instanceof Error) || error.name !== "DaemonRequestError") return false;
+  const { code } = error as DaemonRequestError;
+  return DAEMON_REQUEST_ERROR_CODES.includes(code);
+}
+
+/**
+ * True when `error` means a daemon request exceeded its timeout. The daemon may
+ * still have processed the request, so a timed-out `sendRawTransaction` is a
+ * possibly in-flight broadcast: park it for hash watching instead of retrying.
+ */
+export function isDaemonTimeout(error: unknown): error is DaemonRequestError {
+  return isDaemonRequestError(error) && error.code === "timeout";
+}
+
 /** Default per-request timeout (matches the legacy `NodeWorker.timeout`). */
 export const DEFAULT_TIMEOUT_MS = 10_000;
 
@@ -267,42 +340,65 @@ export function createDaemonClient(opts: DaemonClientOptions): DaemonClient {
   ): Promise<Record<string, unknown>> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    const timeoutError = () =>
-      new Error(`Daemon request to "${path}" timed out after ${timeoutMs}ms.`);
 
     // The timer stays armed through the body read. fetch() fulfills on headers,
     // and a peer can stall the body after a 200.
     try {
-      let response: Response;
+      // Which failure class a thrown non-DaemonRequestError maps to: `fetch`
+      // rejects with network, `response.json()` rejects with decode.
+      let phase: "network" | "decode" = "network";
       try {
-        response = await fetchImpl(`${base}${path}`, {
+        const response = await fetchImpl(`${base}${path}`, {
           method,
           headers: JSON_HEADERS,
           body: method === "POST" ? JSON.stringify(body ?? {}) : undefined,
           signal: controller.signal,
         });
+        if (!response.ok) {
+          throw new DaemonRequestError(
+            "http",
+            `Daemon request to "${path}" returned HTTP ${response.status}.`,
+            {
+              path,
+              status: response.status,
+            },
+          );
+        }
+        phase = "decode";
+        const parsed: unknown = await response.json();
+        if (!isRecord(parsed)) {
+          throw new DaemonRequestError(
+            "decode",
+            `Daemon response for "${path}" was not a JSON object.`,
+            { path },
+          );
+        }
+        return parsed;
       } catch (error: unknown) {
-        if (controller.signal.aborted) throw timeoutError();
+        // Errors already classified keep their class; everything else is a
+        // transport failure, which the abort signal alone distinguishes from a
+        // timeout (fetch and body readers reject with assorted error shapes).
+        if (error instanceof DaemonRequestError) throw error;
+        if (controller.signal.aborted) {
+          throw new DaemonRequestError(
+            "timeout",
+            `Daemon request to "${path}" timed out after ${timeoutMs}ms.`,
+            { path, timeoutMs },
+          );
+        }
+        if (phase === "decode") {
+          throw new DaemonRequestError(
+            "decode",
+            `Daemon response for "${path}" was not valid JSON.`,
+            { path, cause: error },
+          );
+        }
         const reason = error instanceof Error ? error.message : String(error);
-        throw new Error(`Daemon request to "${path}" failed: ${reason}`);
+        throw new DaemonRequestError("network", `Daemon request to "${path}" failed: ${reason}`, {
+          path,
+          cause: error,
+        });
       }
-
-      if (!response.ok) {
-        throw new Error(`Daemon request to "${path}" returned HTTP ${response.status}.`);
-      }
-
-      let parsed: unknown;
-      try {
-        parsed = await response.json();
-      } catch {
-        if (controller.signal.aborted) throw timeoutError();
-        throw new Error(`Daemon response for "${path}" was not valid JSON.`);
-      }
-
-      if (!isRecord(parsed)) {
-        throw new Error(`Daemon response for "${path}" was not a JSON object.`);
-      }
-      return parsed;
     } finally {
       clearTimeout(timeoutId);
     }
