@@ -168,7 +168,9 @@ export interface DaemonClient {
  * - `network` — `fetch` rejected before headers (DNS, TLS, offline, or a reset
  *   before a response). A reset before headers is not proof a submitted body
  *   never reached the daemon.
- * - `http` — a non-2xx response (`status` carries the HTTP status code).
+ * - `http` — a non-2xx response (`status` carries the HTTP status code). A proxy
+ *   502/503/504 (`status >= 502`) can arrive after the daemon already accepted
+ *   a submitted transaction, so treat those as possibly in flight.
  * - `decode` — a 2xx whose body could not be read or parsed, including a drop
  *   while reading the body (`cause` carries that error). A submit in this
  *   class may already be in flight. A 2xx body that parses as a non-object is

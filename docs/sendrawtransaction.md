@@ -48,7 +48,9 @@ request `path`. Branch on the code, not on the message text:
   so treat a timed-out submit as possibly in flight: park it for hash watching
   instead of retrying blind.
 - `isDaemonRequestError(error)` / `error.code` — the other classes; `http` also
-  carries the status code as `error.status`.
+  carries the status code as `error.status`. A proxy 502/503/504 (`status >= 502`)
+  can arrive after the daemon already accepted the transaction, so treat those
+  as possibly in flight too.
 
 Error messages are unchanged and still read `… timed out after Nms.`, so hosts
 that match on that prose keep working; treat that as a compatibility fallback

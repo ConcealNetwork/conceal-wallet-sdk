@@ -19,6 +19,8 @@ Functions: `calculateInterest` (frame selector) · `calculateInterestPreV9` (V3 
 
 425799 + 1 296 000 is below V9, so step 2 can never move a lock height across steps 3 or 4. A 13-month or longer monthly multiple skips V4 and falls to V3, which caps at 12 months, as the daemon does. The SDK carries mainnet heights only.
 
+**Migration note (0.4.0):** Do not pass a far-future sentinel `lockHeight` (such as `999999999`) for quotes or estimates — step 3 (`lockHeight >= DEPOSIT_HEIGHT_V5`) now returns `0`. Pass the prospective lock height (e.g. `currentHeight + 1`, or `UPGRADE_HEIGHT_V9` for a V4 preview when height is unavailable).
+
 ---
 
 ## Per-version operation table

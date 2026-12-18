@@ -10,8 +10,5 @@ coverage/
 # repo-kit py-indexer
 .repo-kit/
 
-# openspec
-openspec/
-
 # cursor
 .cursor/
