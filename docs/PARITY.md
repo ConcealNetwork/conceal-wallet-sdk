@@ -1,11 +1,44 @@
 # PARITY.md — C++ ↔ JS Interest Arithmetic Parity
 
 Ground truth: `conceal-core/src/CryptoNoteCore/Currency.cpp`  
-Functions: `calculateInterest` (V1 dispatcher) · `calculateInterestV2` (V2i/V2w) · `calculateInterestV3` (V3)
+Functions: `calculateInterest` (frame selector) · `calculateInterestPreV9` (V3 / V2 / V1 dispatch) · `calculateInterestV2` (V2i/V2w) · `calculateInterestV3` (V3) · `calculateInterestV4` (V4)
+
+---
+
+## Frame selection (lock height and term)
+
+`calculateDepositInterest` applies the steps in the daemon's order. `lockHeight` is the block that creates the deposit; from V9 the daemon prices a withdrawal at that creation height, so a late withdrawal keeps its frame.
+
+| Step | Rule | Constant |
+|---|---|---|
+| 1 | `term` clamped to the largest legal term | `DEPOSIT_MAX_TERM_V1 = 64800 × 20 = 1 296 000` |
+| 2 | `lockHeight === 425799` ⇒ `lockHeight += term` | `BLOCK_WITH_MISSING_INTEREST` |
+| 3 | `lockHeight ≥ 7 883 456` ⇒ 0 for every term (deposit stays a valid time lock) | `DEPOSIT_HEIGHT_V5` |
+| 4 | `lockHeight ≥ 2 250 000` and `term == M × 21900`, `M ∈ 1..12` ⇒ V4 | `UPGRADE_HEIGHT_V9` (mainnet) |
+| 5 | otherwise V3 / V2 / V1, unchanged | |
+
+425799 + 1 296 000 is below V9, so step 2 can never move a lock height across steps 3 or 4. A 13-month or longer monthly multiple skips V4 and falls to V3, which caps at 12 months, as the daemon does. The SDK carries mainnet heights only.
+
+**Migration note (0.4.0):** Do not pass a far-future sentinel `lockHeight` (such as `999999999`) for quotes or estimates — step 3 (`lockHeight >= DEPOSIT_HEIGHT_V5`) now returns `0`. Pass the prospective lock height (e.g. `currentHeight + 1`, or `UPGRADE_HEIGHT_V9` for a V4 preview when height is unavailable).
 
 ---
 
 ## Per-version operation table
+
+### V4 — monthly deposits locked from V9, integer
+
+`interest = floor(amount × M × (rate + M − 1) / 12000)`, `rate` in tenths of a percent: 29 below 10 000 CCX, 39 below 20 000 CCX, 49 from 20 000 CCX.
+
+| Step | C++ | JS mirror | Notes |
+|---|---|---|---|
+| `M` | index of the matching legal term (loop 1..12) | loop `months = 1..12`, match `term === months * 21900` | no division |
+| tier | `amount ≥ 10000 × COIN`, `≥ 20000 × COIN` | same comparisons in BigInt | |
+| `factor = M × (rate + M − 1)` | `uint32_t` | BigInt | |
+| `amount × factor` | `mul128` | BigInt multiply | exceeds 2⁵³ from about 12.5 M CCX at 12 months |
+| `÷ 12000` | `div128_32`, one final division | BigInt `/` (truncates) | exact |
+| return | `uint64_t` | `Number(bigint)` — at most 1.2 × 10¹³ at the money supply | exact |
+
+V4 differs from V3 on many amounts: 20 001 CCX for 12 months pays **1 200 060 000** on V4 and **1 200 059 904** on V3 (float32). Tests: `tests/deposit-interest-v4.test.ts`, values from conceal-core `tests/UnitTests/TestCurrency.cpp`.
 
 ### V1 — linear, BigInt
 
@@ -90,7 +123,7 @@ const entry = INVESTMENT_M8.find(e => e.quarter === termQuarters);
 const m8 = entry.m8;  // already Math.fround'd, bit-identical to C++
 ```
 
-`termQuarters === 0` returns 0 (C++ result). `termQuarters > 20` throws `Error` (fail closed — table covers 1…20 only; `DEPOSIT_MAX_TERM_V1 = 64800 × 20`; consensus rejects longer terms at accept time). C++ `calculateInterest` itself does not clamp.
+`termQuarters === 0` returns 0 (C++ result). `termQuarters > 20` cannot be reached from `calculateDepositInterest`, which clamps `term` to `DEPOSIT_MAX_TERM_V1 = 64800 × 20` first, as C++ `calculateInterest` does. The throw remains as a guard against table corruption.
 
 ### `__uint128_t` 128-bit multiply/divide
 
@@ -119,6 +152,8 @@ the transaction if the presented interest does not match. Clients should treat l
 computed interest as an estimate only until resync; the canonical value is always the daemon's.
 
 A wallet resync forces re-fetch of daemon-confirmed interest values and clears stale float64 estimates.
+
+**V9 cached-interest note:** a wallet state saved by an SDK without V4 could hold a V3 figure for a deposit created at or after V9. `buildWithdrawTransaction` recomputes interest and refuses the mismatch (fail closed); a rescan recomputes it. No mainnet deposit can have a V9 lock height before activation, so this only affects an older SDK still running past V9.
 
 ---
 

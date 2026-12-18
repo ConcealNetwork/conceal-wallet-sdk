@@ -23,6 +23,10 @@ export const DEPOSIT_HEIGHT_V3 = 413400;
 export const BLOCK_WITH_MISSING_INTEREST = 425799;
 /** Early-deposit 100× multiplier boundary. */
 export const END_MULTIPLIER_BLOCK = 12750;
+/** Mainnet V9: monthly deposits locked at or above this height earn interest v4. */
+export const UPGRADE_HEIGHT_V9 = 2250000;
+/** Deposits locked at or above this height earn no interest; they stay valid time locks. */
+export const DEPOSIT_HEIGHT_V5 = 7883456;
 
 // --- deposit rules (consensus / banking) ---
 
@@ -49,6 +53,8 @@ export const DEPOSIT_RATE_V3: readonly number[] = [0.029, 0.039, 0.049];
 export const DEPOSIT_MIN_TERM = 5040;
 /** One year (legacy V1 divisor). */
 export const DEPOSIT_MAX_TERM = 1 * 12 * DEPOSIT_MIN_TERM_BLOCK;
+/** Largest legal term in any era (20 quarters); longer terms are clamped to it. */
+export const DEPOSIT_MAX_TERM_V1 = 64800 * 20;
 /** Constant rate factor for legacy V1 deposits. */
 export const DEPOSIT_MIN_TOTAL_RATE_FACTOR = 0;
 /** Legacy deposits max total rate. */

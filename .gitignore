@@ -6,3 +6,9 @@ coverage/
 .DS_Store
 .env
 .env.local
+
+# repo-kit py-indexer
+.repo-kit/
+
+# cursor
+.cursor/
