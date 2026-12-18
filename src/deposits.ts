@@ -5,13 +5,18 @@ import {
   BLOCK_WITH_MISSING_INTEREST,
   COIN_UNIT_PLACES,
   DEPOSIT_HEIGHT_V3,
+  DEPOSIT_HEIGHT_V5,
   DEPOSIT_MAX_TERM,
+  DEPOSIT_MAX_TERM_MONTH,
+  DEPOSIT_MAX_TERM_V1,
   DEPOSIT_MAX_TOTAL_RATE,
   DEPOSIT_MIN_TERM,
   DEPOSIT_MIN_TERM_BLOCK,
   DEPOSIT_MIN_TOTAL_RATE_FACTOR,
   END_MULTIPLIER_BLOCK,
+  M_COIN,
   MULTIPLIER_FACTOR,
+  UPGRADE_HEIGHT_V9,
   WEEKLY_BASE_INTEREST,
   WEEKLY_INTEREST_INCREMENT,
 } from "./constants/blockchain";
@@ -62,25 +67,45 @@ export interface DepositInterestInput {
 
 /**
  * Calculate the interest (atomic units) a deposit earns, given its principal `amount`
- * Float32 / BigInt mirror of Conceal daemon `Currency::calculateInterest*` for
- * (atomic), `term` (blocks) and `lockHeight` (deposit block height).
+ * (atomic), `term` (blocks) and `lockHeight` (the block that creates the deposit; for a
+ * quote, the earliest block that can include it). Mirror of Conceal daemon
+ * `Currency::calculateInterest*`.
  *
  * Dispatch (same order as Currency.cpp):
- *  1. `lockHeight === 425799` ⇒ `lockHeight += term` (BLOCK_WITH_MISSING_INTEREST).
- *  2. V3 (monthly) if `term % 21900 === 0 && lockHeight > 413400`.
- *  3. V2 (investment/weekly) if `term % 64800 === 0 || term % 5040 === 0`.
- *  4. V1 (legacy fallback) otherwise — BigInt truncating divide.
+ *  1. `term` is clamped to `DEPOSIT_MAX_TERM_V1`.
+ *  2. `lockHeight === 425799` ⇒ `lockHeight += term` (BLOCK_WITH_MISSING_INTEREST).
+ *  3. `lockHeight >= DEPOSIT_HEIGHT_V5` ⇒ 0 (end of interest).
+ *  4. V4 (integer) if `lockHeight >= UPGRADE_HEIGHT_V9` and `term` is exactly 1..12 months.
+ *  5. V3 (monthly) if `term % 21900 === 0 && lockHeight > 413400`.
+ *  6. V2 (investment/weekly) if `term % 64800 === 0 || term % 5040 === 0`.
+ *  7. V1 (legacy fallback) otherwise — BigInt truncating divide.
  *
  * This determines real withdrawal amounts; the float op order is load-bearing and must
- * not be altered. V3 / V2i / V2w use float32 (Math.fround) + Math.trunc; V1 uses BigInt.
+ * not be altered. V3 / V2i / V2w use float32 (Math.fround) + Math.trunc; V4 and V1 use BigInt.
+ * @ref docs/PARITY.md
  */
 export function calculateDepositInterest(input: DepositInterestInput): number {
-  const { amount, term } = input;
+  const amount = input.amount;
+  // Defense-in-depth, as in the daemon: conceal-core rejects longer terms at output
+  // validation, so this clamp never changes a valid chain output.
+  const term = Math.min(input.term, DEPOSIT_MAX_TERM_V1);
   let lockHeight = input.lockHeight;
 
   // Special case handling for block with missing interest
   if (lockHeight === BLOCK_WITH_MISSING_INTEREST) {
     lockHeight = lockHeight + term;
+  }
+
+  if (lockHeight >= DEPOSIT_HEIGHT_V5) {
+    return 0;
+  }
+
+  if (lockHeight >= UPGRADE_HEIGHT_V9) {
+    for (let months = 1; months <= DEPOSIT_MAX_TERM_MONTH; months++) {
+      if (term === months * DEPOSIT_MIN_TERM_BLOCK) {
+        return calculateInterestV4(amount, months);
+      }
+    }
   }
 
   // Check if this is a V3 deposit (monthly term)
@@ -105,6 +130,21 @@ export function calculateDepositInterest(input: DepositInterestInput): number {
   const base = Number(product / BigInt(100 * m_depositMaxTerm));
 
   return lockHeight <= END_MULTIPLIER_BLOCK ? base * MULTIPLIER_FACTOR : base;
+}
+
+/**
+ * V4 deposits (monthly terms locked from V9): `floor(amount * months * (rate + months - 1) / 12000)`,
+ * `rate` in tenths of a percent (29 / 39 / 49 by tier). The product exceeds 2^53 for large
+ * principals, so it is computed in BigInt with one final division, as Currency.cpp does in 128 bits.
+ */
+function calculateInterestV4(amount: number, months: number): number {
+  const principal = BigInt(Math.trunc(amount));
+  let rateTenths = 29n;
+  if (principal >= 10_000n * BigInt(M_COIN)) rateTenths = 39n;
+  if (principal >= 20_000n * BigInt(M_COIN)) rateTenths = 49n;
+  const m = BigInt(months);
+  const factor = m * (rateTenths + m - 1n);
+  return Number((principal * factor) / 12_000n);
 }
 
 /**
@@ -187,11 +227,8 @@ function calculateInterestV2(amount: number, term: number): number {
     // Bound is DEPOSIT_MAX_TERM_V1 = 64800 * 20 (CryptoNoteConfig.h), not DEPOSIT_MAX_TERM.
     // term === 0 hits this branch (0 % 64800 === 0) when lockHeight ≤ V3 height; C++ pow
     // yields m8=0 → interest 0. Return 0 so scanDepositOutput never aborts.
-    // termQuarters > 20: daemon clamps term to DEPOSIT_MAX_TERM_V1 before dispatch
-    // (defense-in-depth in calculateInterest) and getInterestForInput 0-returns
-    // over-max terms, so C++ never evaluates pow(k) for k > 20; consensus also
-    // rejects those outs at accept time. We have no table entry — fail closed with throw.
-    // rejects those outs at accept time. We have no table entry — fail closed with throw.
+    // termQuarters > 20 is unreachable: calculateDepositInterest clamps term to
+    // DEPOSIT_MAX_TERM_V1 first, as the daemon does. The throw guards table corruption.
     const termQuarters = Math.trunc(term / 64800);
     if (termQuarters === 0) return 0;
     if (termQuarters > 20) {

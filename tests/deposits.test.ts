@@ -194,14 +194,11 @@ describe("calculateDepositInterest — dispatch + V2/V1", () => {
     expect(calculateDepositInterest({ amount: 1e9, term: 0, lockHeight: 300_000 })).toBe(0);
   });
 
-  it("V2i termQuarters > 20 throws (no table; C++ would pow, consensus rejects)", () => {
-    expect(() =>
-      calculateDepositInterest({
-        amount: 50_000 * 1_000_000,
-        term: 64800 * 21,
-        lockHeight: 300_000,
-      }),
-    ).toThrow(/termQuarters 21 out of range 1\.\.20/);
+  it("V2i term above 20 quarters is clamped to 20 quarters, as the daemon does", () => {
+    const amount = 50_000 * 1_000_000;
+    expect(calculateDepositInterest({ amount, term: 64800 * 21, lockHeight: 300_000 })).toBe(
+      calculateDepositInterest({ amount, term: 64800 * 20, lockHeight: 300_000 }),
+    );
   });
 
   it("V1 fallback uses the BigInt truncating divide (term not a 5040/21900/64800 multiple)", () => {
