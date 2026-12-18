@@ -39,6 +39,21 @@ the canonical classification helpers so consumers never re-enumerate statuses:
 - `formatRelayReject(result)` — human-readable reject text for a non-accepted
   result: the bare status, or `"STATUS (reason)"` when a reason is present.
 
+Transport failures are thrown as a `DaemonRequestError` (an `Error` subclass)
+with a stable `code` — `timeout` | `network` | `http` | `decode` — and the
+request `path`. Branch on the code, not on the message text:
+
+- `isDaemonTimeout(error)` — the request exceeded `timeoutMs`, while connecting
+  or while reading the body. The daemon may still have relayed the transaction,
+  so treat a timed-out submit as possibly in flight: park it for hash watching
+  instead of retrying blind.
+- `isDaemonRequestError(error)` / `error.code` — the other classes; `http` also
+  carries the status code as `error.status`.
+
+Error messages are unchanged and still read `… timed out after Nms.`, so hosts
+that match on that prose keep working; treat that as a compatibility fallback
+and migrate to the guard.
+
 ## Outbound queue mapping (deprecated)
 
 | Result | Queue action |

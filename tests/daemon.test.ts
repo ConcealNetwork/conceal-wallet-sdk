@@ -1,11 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createDaemonClient,
+  DaemonRequestError,
   DEFAULT_TIMEOUT_MS,
   formatRelayReject,
+  isDaemonRequestError,
+  isDaemonTimeout,
   normalizeNodeUrl,
   relayAccepted,
 } from "../src/daemon";
+import { isDaemonTimeout as isDaemonTimeoutFromEntry } from "../src/index";
 
 /** Build a `fetch`-compatible mock returning a JSON `Response`. */
 function jsonFetch(payload: unknown, status = 200): typeof fetch {
@@ -19,6 +23,47 @@ function jsonFetch(payload: unknown, status = 200): typeof fetch {
 }
 
 const NODE = "https://node.conceal.network/";
+
+/** `fetch` that never resolves on its own but rejects when its abort signal fires. */
+function hangingFetch(): typeof fetch {
+  return vi.fn(
+    (_url: string, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        });
+      }),
+  ) as unknown as typeof fetch;
+}
+
+/**
+ * `fetch` that resolves headers immediately, then stalls the body until the
+ * abort signal fires. The body rejects with a plain `Error` (not an
+ * `AbortError`), so the client must key off the signal rather than the name.
+ */
+function stalledBodyFetch(): typeof fetch {
+  return vi.fn((_url: string, init?: RequestInit) => {
+    const response = {
+      ok: true,
+      status: 200,
+      json: () =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new Error("body stalled"));
+          });
+        }),
+    };
+    return Promise.resolve(response as Response);
+  }) as unknown as typeof fetch;
+}
+
+/** `fetch` returning a 200 with a body that is not JSON. */
+function invalidJsonFetch(): typeof fetch {
+  return vi.fn(
+    async () =>
+      new Response("not-json", { status: 200, headers: { "Content-Type": "text/plain" } }),
+  ) as unknown as typeof fetch;
+}
 
 describe("relayAccepted / formatRelayReject", () => {
   it("accepts OK and Not relayed, rejects everything else", () => {
@@ -410,6 +455,186 @@ describe("getTransactionsPool", () => {
   });
 });
 
+describe("DaemonRequestError", () => {
+  /** Resolve to the rejection value so the error object itself can be inspected. */
+  function failure(promise: Promise<unknown>): Promise<unknown> {
+    return promise.catch((error: unknown) => error);
+  }
+
+  it("is an Error carrying a stable name and code", () => {
+    const error = new DaemonRequestError("timeout", "boom", { path: "getheight", timeoutMs: 5 });
+    expect(error).toBeInstanceOf(Error);
+    expect(error.name).toBe("DaemonRequestError");
+    expect(error.message).toBe("boom");
+    expect(error.code).toBe("timeout");
+    expect(error.path).toBe("getheight");
+    expect(error.timeoutMs).toBe(5);
+    expect(error.status).toBeUndefined();
+    expect(error.cause).toBeUndefined();
+  });
+
+  it("carries the HTTP status only for http failures", () => {
+    const error = new DaemonRequestError("http", "boom", { path: "getheight", status: 503 });
+    expect(error.status).toBe(503);
+    expect(error.timeoutMs).toBeUndefined();
+  });
+
+  it("preserves the underlying cause", () => {
+    const cause = new TypeError("fetch failed");
+    const error = new DaemonRequestError("network", "boom", { path: "getheight", cause });
+    expect(error.cause).toBe(cause);
+  });
+
+  it("isDaemonRequestError accepts the class and a matching error from another SDK copy", () => {
+    const own = new DaemonRequestError("network", "boom", { path: "getheight" });
+    expect(isDaemonRequestError(own)).toBe(true);
+
+    // A separately bundled copy of the SDK fails `instanceof`; the guard must
+    // still recognize it by name + code.
+    const foreign = Object.assign(new Error("boom"), {
+      name: "DaemonRequestError",
+      code: "timeout",
+      path: "getheight",
+    });
+    expect(foreign).not.toBeInstanceOf(DaemonRequestError);
+    expect(isDaemonRequestError(foreign)).toBe(true);
+    expect(isDaemonTimeout(foreign)).toBe(true);
+  });
+
+  it("isDaemonRequestError rejects unrelated values", () => {
+    expect(isDaemonRequestError(new Error("timed out"))).toBe(false);
+    expect(isDaemonRequestError(new TypeError("fetch failed"))).toBe(false);
+    expect(isDaemonRequestError(null)).toBe(false);
+    expect(isDaemonRequestError("DaemonRequestError")).toBe(false);
+    expect(isDaemonRequestError({ name: "DaemonRequestError", code: "timeout" })).toBe(false);
+    // Right name but a code this SDK does not define: not part of the contract.
+    expect(
+      isDaemonRequestError(Object.assign(new Error("x"), { name: "DaemonRequestError" })),
+    ).toBe(false);
+    expect(
+      isDaemonRequestError(
+        Object.assign(new Error("x"), { name: "DaemonRequestError", code: "telemetry" }),
+      ),
+    ).toBe(false);
+  });
+
+  it("isDaemonTimeout is true only for the timeout class", () => {
+    for (const code of ["network", "http", "decode"] as const) {
+      expect(isDaemonTimeout(new DaemonRequestError(code, "boom", { path: "getheight" }))).toBe(
+        false,
+      );
+    }
+    expect(isDaemonTimeout(new DaemonRequestError("timeout", "boom", { path: "getheight" }))).toBe(
+      true,
+    );
+    // The prose-only signal a plain Error carries is NOT a typed timeout.
+    expect(isDaemonTimeout(new Error('Daemon request to "x" timed out after 1ms.'))).toBe(false);
+    expect(isDaemonTimeout(undefined)).toBe(false);
+  });
+
+  it("is exported from the package entry alongside isDaemonRequestError", () => {
+    expect(isDaemonTimeoutFromEntry).toBe(isDaemonTimeout);
+  });
+
+  it("classifies a network failure as network and keeps the cause", async () => {
+    const cause = new TypeError("fetch failed");
+    const fetchMock = vi.fn(() => Promise.reject(cause)) as unknown as typeof fetch;
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: fetchMock });
+
+    const error = await failure(client.sendRawTransaction("deadbeef"));
+    expect(error).toBeInstanceOf(DaemonRequestError);
+    expect(isDaemonRequestError(error)).toBe(true);
+    expect(isDaemonTimeout(error)).toBe(false);
+    expect(error).toMatchObject({ code: "network", path: "sendrawtransaction", cause });
+  });
+
+  it("classifies a non-Error fetch rejection as network", async () => {
+    const fetchMock = vi.fn(() => Promise.reject("offline")) as unknown as typeof fetch;
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: fetchMock });
+
+    await expect(client.getHeight()).rejects.toMatchObject({
+      name: "DaemonRequestError",
+      code: "network",
+      path: "getheight",
+      cause: "offline",
+    });
+  });
+
+  it("classifies an HTTP error response as http with the status", async () => {
+    // A busy/unsynced core answers HTTP 500 `Core is busy` before the handler runs.
+    const client = createDaemonClient({
+      nodeUrl: NODE,
+      fetch: jsonFetch({ status: "Core is busy" }, 500),
+    });
+
+    const error = await failure(client.sendRawTransaction("deadbeef"));
+    expect(error).toBeInstanceOf(DaemonRequestError);
+    expect(isDaemonTimeout(error)).toBe(false);
+    expect(error).toMatchObject({
+      name: "DaemonRequestError",
+      code: "http",
+      path: "sendrawtransaction",
+      status: 500,
+    });
+  });
+
+  it("classifies an undecodable body as decode", async () => {
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: invalidJsonFetch() });
+
+    const error = await failure(client.getHeight());
+    expect(error).toBeInstanceOf(DaemonRequestError);
+    expect(isDaemonTimeout(error)).toBe(false);
+    expect(error).toMatchObject({ name: "DaemonRequestError", code: "decode", path: "getheight" });
+  });
+
+  it("classifies a non-object JSON body as decode", async () => {
+    const fetchMock = vi.fn(
+      async () =>
+        new Response("[1,2,3]", { status: 200, headers: { "Content-Type": "application/json" } }),
+    ) as unknown as typeof fetch;
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: fetchMock });
+
+    await expect(client.getHeight()).rejects.toMatchObject({
+      code: "decode",
+      path: "getheight",
+    });
+  });
+
+  it("leaves post-parse validation failures as plain Errors (the daemon answered)", async () => {
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: jsonFetch({ status: "BUSY" }) });
+    const error = await failure(client.getHeight());
+    expect(error).toBeInstanceOf(Error);
+    expect(isDaemonRequestError(error)).toBe(false);
+  });
+
+  it("keeps every failure message byte-identical for prose-matching hosts", async () => {
+    // Hosts on an older SDK decide park-vs-retry on `message.includes("timed out")`,
+    // so these strings are a compatibility contract until they migrate to the guard.
+    const fetchRejection = (reason: unknown): typeof fetch =>
+      vi.fn(() => Promise.reject(reason)) as unknown as typeof fetch;
+
+    expect(
+      await failure(clientWith(fetchRejection(new TypeError("fetch failed"))).getHeight()),
+    ).toMatchObject({ message: 'Daemon request to "getheight" failed: fetch failed' });
+    expect(await failure(clientWith(fetchRejection("offline")).getHeight())).toMatchObject({
+      message: 'Daemon request to "getheight" failed: offline',
+    });
+    expect(await failure(clientWith(jsonFetch({}, 500)).getHeight())).toMatchObject({
+      message: 'Daemon request to "getheight" returned HTTP 500.',
+    });
+    expect(await failure(clientWith(invalidJsonFetch()).getHeight())).toMatchObject({
+      message: 'Daemon response for "getheight" was not valid JSON.',
+    });
+    expect(await failure(clientWith(jsonFetch([1, 2, 3])).getHeight())).toMatchObject({
+      message: 'Daemon response for "getheight" was not a JSON object.',
+    });
+  });
+});
+
+function clientWith(fetchImpl: typeof fetch): ReturnType<typeof createDaemonClient> {
+  return createDaemonClient({ nodeUrl: NODE, fetch: fetchImpl });
+}
+
 describe("timeouts", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -418,52 +643,54 @@ describe("timeouts", () => {
     vi.useRealTimers();
   });
 
-  it("rejects with a clear error when the request exceeds timeoutMs", async () => {
-    // A fetch that never resolves on its own, but honors the abort signal.
-    const hangingFetch = vi.fn(
-      (_url: string, init?: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          const signal = init?.signal;
-          if (signal) {
-            signal.addEventListener("abort", () => {
-              reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
-            });
-          }
-        }),
-    ) as unknown as typeof fetch;
+  it("rejects with a typed timeout error when the request exceeds timeoutMs", async () => {
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: hangingFetch(), timeoutMs: 50 });
 
-    const client = createDaemonClient({ nodeUrl: NODE, fetch: hangingFetch, timeoutMs: 50 });
-
-    const promise = client.getHeight();
-    const assertion = expect(promise).rejects.toThrow(/timed out after 50ms/);
+    const settled = client.getHeight().catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(60);
-    await assertion;
+    const error = await settled;
+
+    expect(error).toBeInstanceOf(DaemonRequestError);
+    expect(isDaemonTimeout(error)).toBe(true);
+    expect(error).toMatchObject({
+      name: "DaemonRequestError",
+      code: "timeout",
+      path: "getheight",
+      timeoutMs: 50,
+      // Byte-identical to the pre-typed message (see "keeps every failure message").
+      message: 'Daemon request to "getheight" timed out after 50ms.',
+    });
+    expect(error).not.toHaveProperty("status");
   });
 
-  it("rejects when the response body stalls past timeoutMs", async () => {
+  it("rejects with the same typed timeout error when the response body stalls past timeoutMs", async () => {
     // Headers arrive immediately. The body honors abort but rejects with a
     // plain Error, so the client must key off the signal rather than AbortError.
-    const stalledBodyFetch = vi.fn((_url: string, init?: RequestInit) => {
-      const signal = init?.signal;
-      const response = {
-        ok: true,
-        status: 200,
-        json: () =>
-          new Promise((_resolve, reject) => {
-            signal?.addEventListener("abort", () => {
-              reject(new Error("body stalled"));
-            });
-          }),
-      };
-      return Promise.resolve(response as Response);
-    }) as unknown as typeof fetch;
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: stalledBodyFetch(), timeoutMs: 50 });
 
-    const client = createDaemonClient({ nodeUrl: NODE, fetch: stalledBodyFetch, timeoutMs: 50 });
-
-    const promise = client.getHeight();
-    const assertion = expect(promise).rejects.toThrow(/timed out after 50ms/);
+    const settled = client.getHeight().catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(60);
-    await assertion;
+    const error = await settled;
+
+    expect(isDaemonTimeout(error)).toBe(true);
+    expect(error).toMatchObject({
+      code: "timeout",
+      path: "getheight",
+      timeoutMs: 50,
+      message: 'Daemon request to "getheight" timed out after 50ms.',
+    });
+  });
+
+  it("does not report a timeout when fetch fails before the deadline", async () => {
+    const fetchMock = vi.fn(() =>
+      Promise.reject(new TypeError("fetch failed")),
+    ) as unknown as typeof fetch;
+    const client = createDaemonClient({ nodeUrl: NODE, fetch: fetchMock, timeoutMs: 50 });
+
+    const error = await client.getHeight().catch((e: unknown) => e);
+    expect(isDaemonTimeout(error)).toBe(false);
+    expect(error).toMatchObject({ code: "network" });
+    expect(vi.getTimerCount()).toBe(0); // the abort timer is always cleared
   });
 
   it("falls back to the default timeout when none is provided", () => {
