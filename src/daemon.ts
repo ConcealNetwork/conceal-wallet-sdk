@@ -165,9 +165,14 @@ export interface DaemonClient {
  * - `timeout` — the request exceeded `timeoutMs` before headers or before the
  *   body finished arriving. The daemon may still have received and relayed a
  *   submitted transaction, so a timed-out submit is possibly in flight.
- * - `network` — `fetch` rejected (DNS, TLS, connection reset, offline).
+ * - `network` — `fetch` rejected before headers (DNS, TLS, offline, or a reset
+ *   before a response). A reset before headers is not proof a submitted body
+ *   never reached the daemon.
  * - `http` — a non-2xx response (`status` carries the HTTP status code).
- * - `decode` — a 2xx response whose body was not a JSON object.
+ * - `decode` — a 2xx whose body could not be read or parsed, including a drop
+ *   while reading the body (`cause` carries that error). A submit in this
+ *   class may already be in flight. A 2xx body that parses as a non-object is
+ *   also `decode`.
  *
  * Errors thrown after a response was parsed and validated as an object (non-OK
  * daemon `status`, malformed fields, invalid arguments) are plain `Error`s: the
